@@ -132,6 +132,23 @@ ad_is_open() {
   return 0
 }
 
+# A rewarded request that comes back empty logs onRewardVideoAdFailedToLoad:80100
+# within ~12s. The SDK has already answered at that point, so sitting out the
+# rest of the 180s window cannot change the outcome - it only costs ~3 minutes
+# per attempt, which is what turned a 10%-fill day into 60 rounds in 5.5 hours
+# (12-03, 12-04) and left the 18-ad chain stranded at 1/9. The next round is a
+# faster and equally valid retry, so report the miss and let the caller move on.
+#
+# Counting rather than clearing the buffer: `logcat -c` silently fails on some
+# builds, and a stale line would then mark every round as empty. Comparing the
+# count before and after the tap only needs the tail of the buffer to work.
+ad_no_fill_count() {
+  local count
+  count="$(adb_quick logcat -d -v threadtime -t 200 2>/dev/null \
+    | grep -cE 'onRewardVideoAdFailedToLoad:(80100|80003)' || true)"
+  printf '%s\n' "${count:-0}"
+}
+
 capture_ui() {
   local name="$1"
   local with_png="${2:-}"
@@ -509,10 +526,16 @@ if (( mobile_planned > 0 )); then
       break
     fi
 
+    misses_before="$(ad_no_fill_count)"
     adb_run shell input tap 540 746
     sleep 15
     capture_screen "screen-mobile-ad-started-$round"
-    sleep 60
+    # Same early exit as the PC loop: once the SDK has answered 80100 there is
+    # no video coming, so skip the 60s watch window instead of burning it.
+    misses_now="$(ad_no_fill_count)"
+    if ad_is_open || (( misses_now <= misses_before )); then
+      sleep 60
+    fi
     capture_screen "screen-mobile-ad-finished-$round"
     close_reward_ad mobile || true
 
@@ -661,12 +684,14 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
       break
     fi
     if (( consecutive_fail >= 3 )); then
-      # Back off gradually instead of a flat 300s: a short first wait keeps
-      # more attempts inside the same budget, while repeated no-fill still
-      # gets the longer recovery pause. Any verified ad resets the backoff.
+      # Back off gradually instead of a flat 300s. Now that an empty response
+      # ends its round in ~30s instead of ~195s, a 300s pause is worth ten
+      # rounds of retries - far more than the SDK needs to recover from an
+      # empty bid. 60/90/120s keeps attempts dense while still spacing out a
+      # source that has been dry for a while.
       cooldown_stage=$((cooldown_stage + 1))
-      wait_seconds=$(( 60 + cooldown_stage * 60 ))
-      if (( wait_seconds > 300 )); then wait_seconds=300; fi
+      wait_seconds=$(( 30 + cooldown_stage * 30 ))
+      if (( wait_seconds > 120 )); then wait_seconds=120; fi
       fail_cooldown "$wait_seconds"
       consecutive_fail=1
       if ! time_left; then
@@ -769,11 +794,26 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
       continue
     fi
 
+    # Count the SDK's empty-bid answers before the tap, so anything above this
+    # baseline belongs to this request (no need to clear the buffer).
+    misses_before="$(ad_no_fill_count)"
     tap_resource UIADSubmit || true
     ad_opened="false"
+    no_fill="false"
     for attempt in $(seq 1 90); do
       if ad_is_open; then
         ad_opened="true"
+        break
+      fi
+      if (( $(ad_no_fill_count) > misses_before )); then
+        # One last look before giving up: the SDK occasionally retries on its
+        # own and opens a second request a few seconds later.
+        sleep 4
+        if ad_is_open; then
+          ad_opened="true"
+          break
+        fi
+        no_fill="true"
         break
       fi
       sleep 2
@@ -785,7 +825,11 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
     done
     if [[ "$ad_opened" != "true" ]]; then
       consecutive_fail=$((consecutive_fail + 1))
-      echo "pc_round=$round rewarded ad did not open (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
+      if [[ "$no_fill" == "true" ]]; then
+        echo "pc_round=$round no fill (80100) (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
+      else
+        echo "pc_round=$round rewarded ad did not open (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
+      fi
       collect_diagnostics "pc-noopen-$round"
       return_to_pc_page
       continue
