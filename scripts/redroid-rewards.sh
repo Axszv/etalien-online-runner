@@ -491,20 +491,29 @@ if (( mobile_ads > 0 )) && [[ "$next0" != "0" ]]; then
   echo "mobile_planned=$mobile_planned" | tee -a "$out/probe-status.txt"
 fi
 
-if (( mobile_planned > 0 )); then
+mobile_done="false"
+# One run must claim everything, so there is no give-up threshold here:
+# failed rounds cool down and retry until the ladder is done or the time
+# budget runs out. Failures are usually the SDK's no-fill, which is
+# time-based — an immediate re-tap repeats it, waiting does not.
+#
+# Callable twice: the first pass is capped at mobile_budget (45% of the run)
+# so the PC ladder always gets a floor; when a bad ad day exhausts that slice
+# with the ladder still open, the PC phase gives the leftover wall-clock back
+# and a second pass resumes from the verified count. (12-21 catch-up: mobile
+# stopped at 2/4 when its 63m slice ended, PC finished 9/9 in 62m, and the
+# remaining 17m were thrown away because the phase never ran again.)
+run_mobile_phase() {
+  local suffix="${1:-}"
+  local consecutive_fail=0 round=0 tag before next_now misses_before misses_now verified after poll
   adb_run shell svc power stayon true >/dev/null 2>&1 || true
-  enter_mobile_page start-mobile-activity.txt
+  enter_mobile_page "start-mobile-activity${suffix}.txt"
   sleep 90
-  capture_ui screen-mobile-reward
+  capture_ui "screen-mobile-reward${suffix}"
 
-  # One run must claim everything, so there is no give-up threshold here:
-  # failed rounds cool down and retry until the ladder is done or the time
-  # budget runs out. Failures are usually the SDK's no-fill, which is
-  # time-based — an immediate re-tap repeats it, waiting does not.
-  consecutive_fail=0
-  round=0
   while (( mobile_ok < mobile_planned )); do
     round=$((round + 1))
+    tag="${round}${suffix}"
     if ! mobile_time_left; then
       echo "mobile budget exhausted before mobile round $round (claimed $mobile_ok/$mobile_planned)" | tee -a "$out/probe-status.txt"
       break
@@ -514,14 +523,15 @@ if (( mobile_planned > 0 )); then
       consecutive_fail=1
       if ! mobile_time_left; then break; fi
     fi
-    if ! protocol_snapshot "$out/activity-before-$round.json"; then
+    if ! protocol_snapshot "$out/activity-before-$tag.json"; then
       echo "mobile_round=$round protocol poll failed" | tee -a "$out/probe-status.txt"
       sleep 10
       continue
     fi
-    before="$(protocol_value "$out/activity-before-$round.json" userWatchCnt)"; before="${before:-$watch0}"
-    next_now="$(protocol_value "$out/activity-before-$round.json" nextVideoCnt)"; next_now="${next_now:-1}"
+    before="$(protocol_value "$out/activity-before-$tag.json" userWatchCnt)"; before="${before:-$watch0}"
+    next_now="$(protocol_value "$out/activity-before-$tag.json" nextVideoCnt)"; next_now="${next_now:-1}"
     if [[ "$next_now" == "0" ]]; then
+      mobile_done="true"
       echo "mobile ladder complete at round $round" | tee -a "$out/probe-status.txt"
       break
     fi
@@ -529,23 +539,23 @@ if (( mobile_planned > 0 )); then
     misses_before="$(ad_no_fill_count)"
     adb_run shell input tap 540 746
     sleep 15
-    capture_screen "screen-mobile-ad-started-$round"
+    capture_screen "screen-mobile-ad-started-$tag"
     # Same early exit as the PC loop: once the SDK has answered 80100 there is
     # no video coming, so skip the 60s watch window instead of burning it.
     misses_now="$(ad_no_fill_count)"
     if ad_is_open || (( misses_now <= misses_before )); then
       sleep 60
     fi
-    capture_screen "screen-mobile-ad-finished-$round"
+    capture_screen "screen-mobile-ad-finished-$tag"
     close_reward_ad mobile || true
 
     verified="false"
     for poll in $(seq 1 9); do
       sleep 10
-      if ! protocol_snapshot "$out/activity-poll-$round-$poll.json"; then
+      if ! protocol_snapshot "$out/activity-poll-$tag-$poll.json"; then
         continue
       fi
-      after="$(protocol_value "$out/activity-poll-$round-$poll.json" userWatchCnt)"
+      after="$(protocol_value "$out/activity-poll-$tag-$poll.json" userWatchCnt)"
       after="${after:-$before}"
       if (( after > before )); then
         verified="true"
@@ -558,20 +568,24 @@ if (( mobile_planned > 0 )); then
       echo "mobile_round=$round verified watch=$after" | tee -a "$out/probe-status.txt"
       # A verified round needs no forensic screenshots; keep only the XML
       # trail so a 5-hour run does not eat the account's 0.5GB storage quota.
-      rm -f "$out/screen-mobile-ad-started-$round.png" \
-            "$out/screen-mobile-ad-finished-$round.png"
+      rm -f "$out/screen-mobile-ad-started-$tag.png" \
+            "$out/screen-mobile-ad-finished-$tag.png"
     else
       consecutive_fail=$((consecutive_fail + 1))
       echo "mobile_round=$round NOT verified (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
-      collect_diagnostics "mobile-fail-$round"
+      collect_diagnostics "mobile-fail-$tag"
       adb_run shell am force-stop "$package_name" || true
-      enter_mobile_page "restart-mobile-$round.txt"
+      enter_mobile_page "restart-mobile-$tag.txt"
       sleep 30
     fi
   done
   if ! protocol_snapshot "$out/activity-mobile-final.json"; then
     cp "$out/activity-start.json" "$out/activity-mobile-final.json" 2>/dev/null || true
   fi
+}
+
+if (( mobile_planned > 0 )); then
+  run_mobile_phase ""
 else
   cp "$out/activity-start.json" "$out/activity-mobile-final.json" 2>/dev/null || true
   if (( mobile_ads > 0 )); then
@@ -882,6 +896,16 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
   done
 fi
 
+# --- Phase 3: second mobile pass on the time the PC ladder left behind.
+# The PC ladder is finished or out of time at this point, so the mobile cap
+# no longer needs to protect anything: hand the remaining wall-clock to it.
+if (( mobile_planned > 0 )) && (( mobile_ok < mobile_planned )) \
+    && [[ "$mobile_done" != "true" ]] && time_left; then
+  echo "mobile pass 2: $(( mobile_planned - mobile_ok )) left, time_left=yes" | tee -a "$out/probe-status.txt"
+  mobile_deadline=$deadline
+  run_mobile_phase "-pass2"
+fi
+
 # --- Summary.
 final_file="$out/activity-start.json"
 if [[ -f "$out/activity-mobile-final.json" ]]; then
@@ -942,7 +966,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 if [[ "$pc_success" != "true" ]]; then
-  echo "::error::PC ladder unfinished at $pc_before/$pc_total (verified $pc_ok/$pc_planned). The workflow schedules one fresh-container catch-up before the daily reset; to retry manually: gh workflow run etalien-daily-rewards --repo Axszv/etalien-online-runner --ref main -f total_budget=8400"
+  echo "::error::PC ladder unfinished at $pc_before/$pc_total (verified $pc_ok/$pc_planned). The workflow schedules one fresh-container catch-up before the daily reset; to retry manually: gh workflow run etalien-daily-rewards --repo Axszv/etalien-online-runner --ref main -f total_budget=18600"
 fi
 if [[ "$mobile_success" != "true" ]]; then
   echo "::error::Mobile ladder unfinished: verified $mobile_ok/$mobile_planned, next=$next_final"

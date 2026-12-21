@@ -295,10 +295,19 @@ jobs:
           now="$(date -u +%s)"
           reset="$(date -u -d "$(date -u +%Y-%m-%d) 16:00:00" +%s)"
           remaining=$(( reset - now ))
-          if (( remaining < 6000 )); then
+          if (( remaining < 9600 )); then
             echo "Only ${remaining}s left before the daily reset; skipping catch-up."
             exit 0
           fi
+          # Give the catch-up every second that fits before the reset, not a
+          # fixed 8400s slice. On 12-21 the first run ended at 03:44 UTC with
+          # both ladders open (mobile 3/7, PC 8/9); the fixed 8400s catch-up
+          # spent 63m on mobile (2/4) and 62m finishing PC, then had nothing
+          # left for the two missing mobile ads and failed again. The script
+          # timeout is 330m, so cap the budget at 18600s and keep a 6000s
+          # safety margin before the 16:00 UTC reset.
+          budget=$(( remaining - 6000 ))
+          if (( budget > 18600 )); then budget=18600; fi
 
           # Never stack two catch-ups: a manual one may already be running, or
           # one may already have succeeded earlier today. Skip this run itself:
@@ -324,9 +333,9 @@ jobs:
             exit 0
           fi
 
-          echo "Scheduling one fresh-container catch-up (${remaining}s before the daily reset)."
+          echo "Scheduling one fresh-container catch-up (${remaining}s before the daily reset, budget ${budget}s)."
           if gh workflow run etalien-daily-rewards --repo "$repo" --ref main \
-              -f total_budget=8400 -f attempt=2; then
+              -f total_budget="$budget" -f attempt=2; then
             echo "::notice::An automatic catch-up run has been started; no manual action needed."
           else
             echo "::warning::automatic catch-up dispatch failed (check GH_PAT scopes)"
