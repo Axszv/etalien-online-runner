@@ -105,6 +105,10 @@ mobile_time_left() {
   (( SECONDS < mobile_deadline ))
 }
 
+pc_time_left() {
+  (( SECONDS < pc_deadline ))
+}
+
 protocol_snapshot() {
   node src/cli.mjs inspect > "$1" 2> "$out/inspect-error.txt"
 }
@@ -595,6 +599,15 @@ fi
 
 # --- Phase 2: My Games PC acceleration ladder. Navigation also happens when
 # --- pc_ads=0 so the probe workflow keeps its dry-run reporting.
+# When mobile is still short, hold back a slice of the budget for the second
+# mobile pass instead of letting the PC loop eat the deadline: on 12-25 the
+# main run had mobile at 6/7 and only finished it in pass 2 after the PC phase
+# gave up. Without a reserve, a stall-free PC loop would have starved it.
+pc_deadline=$deadline
+if (( mobile_planned > 0 )) && (( mobile_ok < mobile_planned )) \
+    && [[ "$mobile_done" != "true" ]]; then
+  pc_deadline=$(( deadline - 2400 ))
+fi
 pc_ok=0
 pc_planned=0
 pc_before=0
@@ -675,26 +688,22 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
   # after a pause repeatedly succeed where an immediate re-tap repeats it.
   consecutive_fail=0
   rounds_used=0
-  last_verified_round=0
   cooldown_stage=0
-  # A day with a dead ad source must not burn the whole wall-clock budget.
-  # The worst successful run needed 23 consecutive misses before fill came
-  # back, so allow 30 and stop early if nothing at all has been verified.
-  stall_limit=30
-  # No hard round cap: a poor-fill day legitimately needs many rounds, and the
-  # only thing that should stop the PC ladder is running out of wall-clock
-  # budget. (A fixed pc_ads+20 cap from the 8100s-budget era now cuts the run
-  # off with time left on the board, e.g. run 37898864948 stranded stage 3 at
-  # 5/9 on round 35 with time_left=yes.) round tracks progress for logging.
+  # No stall limit: a dry spell is not a dead source, and stopping early
+  # throws away wall-clock budget that cannot be recovered. On 12-24 the PC
+  # phase quit after 30 empty rounds (51m) with 0/9 and 2h07m of budget left;
+  # on 12-25 and 12-26 the catch-ups quit at 04:52 and 05:49 with 2h29m and
+  # 2h31m left, each time after a long 80100 streak that had already started
+  # to break. The only thing that ends the PC ladder is running out of
+  # wall-clock budget (or finishing it). round tracks progress for logging.
+  # A fixed pc_ads+20 cap from the 8100s-budget era also cut runs off with
+  # time left on the board (run 37898864948 stranded stage 3 at 5/9 on round
+  # 35 with time_left=yes), so keep the cap far above what the budget allows.
   max_rounds=$((pc_ads + 500))
   while (( pc_planned > 0 )); do
     rounds_used=$((rounds_used + 1))
-    if (( rounds_used > max_rounds )) || ! time_left; then
-      echo "PC phase stopping (rounds=$rounds_used, time_left=$(time_left && echo yes || echo no))" | tee -a "$out/probe-status.txt"
-      break
-    fi
-    if (( rounds_used - last_verified_round > stall_limit )); then
-      echo "PC phase stopping (no verified ad in the last $stall_limit rounds; ad source appears empty)" | tee -a "$out/probe-status.txt"
+    if (( rounds_used > max_rounds )) || ! pc_time_left; then
+      echo "PC phase stopping (rounds=$rounds_used, time_left=$(pc_time_left && echo yes || echo no))" | tee -a "$out/probe-status.txt"
       break
     fi
     if (( consecutive_fail >= 3 )); then
@@ -708,7 +717,7 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
       if (( wait_seconds > 120 )); then wait_seconds=120; fi
       fail_cooldown "$wait_seconds"
       consecutive_fail=1
-      if ! time_left; then
+      if ! pc_time_left; then
         echo "PC phase stopping (wall-clock budget exhausted)" | tee -a "$out/probe-status.txt"
         break
       fi
@@ -733,7 +742,7 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
       pc_planned=$((pc_planned - 1))
       unlocked="false"
       for wait in $(seq 1 30); do
-        if ! time_left; then break; fi
+        if ! pc_time_left; then break; fi
         sleep 20
         capture_ui "screen-pc-unlock-$round-$wait"
         fresh="$(pc_progress "$out/screen-pc-unlock-$round-$wait.xml" || echo "")"
@@ -762,9 +771,7 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
         echo "next stage never unlocked" | tee -a "$out/probe-status.txt"
         break
       fi
-      # Clearing a stage is real progress; don't let unlock polling count
-      # toward the no-progress stall limit.
-      last_verified_round=$round
+      # Clearing a stage is real progress.
       cooldown_stage=0
       consecutive_fail=0
       continue
@@ -884,7 +891,6 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
       pc_ok=$((pc_ok + 1))
       consecutive_fail=0
       cooldown_stage=0
-      last_verified_round=$round
       echo "pc_round=$round verified progress=$pc_before/$pc_total" | tee -a "$out/probe-status.txt"
       rm -f "$out/screen-pc-ad-started-$round.png" "$out/screen-pc-ad-15s-$round.png" \
             "$out/screen-pc-ad-45s-$round.png" "$out/screen-pc-ad-finished-$round.png"

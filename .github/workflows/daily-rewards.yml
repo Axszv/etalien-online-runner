@@ -265,13 +265,16 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # A dead ad source in the daytime container has recovered every single
-      # time a fresh container was started in the evening. Do that automatically
-      # once per day instead of relying on someone reading the failure email.
+      # A dead ad source in one container has recovered every single time a
+      # fresh container was started, so retry automatically while there is
+      # still time before the 16:00 UTC reset. Up to two catch-ups per day
+      # (attempt 2, then 3): 12-25 and 12-26 both failed twice because the
+      # first catch-up burned its early dry streak and quit with hours left.
       - name: Auto catch-up on unfinished ladder
-        if: failure() && steps.ads.outcome == 'failure' && inputs.attempt != '2'
+        if: failure() && steps.ads.outcome == 'failure' && inputs.attempt != '3'
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
+          ATTEMPT: ${{ inputs.attempt }}
         shell: bash
         run: |
           set -euo pipefail
@@ -333,9 +336,10 @@ jobs:
             exit 0
           fi
 
-          echo "Scheduling one fresh-container catch-up (${remaining}s before the daily reset, budget ${budget}s)."
+          next_attempt=$(( ${ATTEMPT:-1} + 1 ))
+          echo "Scheduling catch-up attempt ${next_attempt} (${remaining}s before the daily reset, budget ${budget}s)."
           if gh workflow run etalien-daily-rewards --repo "$repo" --ref main \
-              -f total_budget="$budget" -f attempt=2; then
+              -f total_budget="$budget" -f attempt="$next_attempt"; then
             echo "::notice::An automatic catch-up run has been started; no manual action needed."
           else
             echo "::warning::automatic catch-up dispatch failed (check GH_PAT scopes)"
