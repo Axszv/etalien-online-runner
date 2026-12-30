@@ -1,0 +1,40 @@
+name: Restore repository visibility
+
+# Temporary helper for the 2026-12-30/31 GitHub Actions minutes exhaustion.
+# Triggered once by cron-job.org at 2026-12-31 23:00 Asia/Shanghai.
+# Lives in a public repo so it can run while private repos are blocked.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set the daily repos back to private
+        env:
+          TOKEN: ${{ secrets.REPO_VISIBILITY_TOKEN }}
+        run: |
+          set -e
+          for repo in web-auto epic-kiosk glacc-online-runner tg-auto-sign-action; do
+            code=$(curl -sS -o /tmp/resp.json -w '%{http_code}' -X PATCH \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -d '{"private":true}' \
+              "https://api.github.com/repos/Axszv/$repo")
+            echo "$repo -> HTTP $code"
+            head -c 200 /tmp/resp.json
+            echo
+            [ "$code" = "200" ]
+          done
+
+      - name: Remove the temporary admin token secret
+        env:
+          TOKEN: ${{ secrets.REPO_VISIBILITY_TOKEN }}
+        run: |
+          curl -fsS -X DELETE \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/Axszv/etalien-online-runner/actions/secrets/REPO_VISIBILITY_TOKEN" \
+            || echo "secret cleanup skipped"
