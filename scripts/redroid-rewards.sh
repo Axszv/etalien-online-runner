@@ -146,11 +146,16 @@ ad_is_open() {
 # Counting rather than clearing the buffer: `logcat -c` silently fails on some
 # builds, and a stale line would then mark every round as empty. Comparing the
 # count before and after the tap only needs the tail of the buffer to work.
-ad_no_fill_count() {
-  local count
-  count="$(adb_quick logcat -d -v threadtime -t 200 2>/dev/null \
-    | grep -cE 'onRewardVideoAdFailedToLoad:(80100|80003)' || true)"
-  printf '%s\n' "${count:-0}"
+# Filter by tag instead of `-t 200`: the app's ad SDKs log hundreds of lines
+# per request, so the 80100 line was often pushed out of the 200-line tail
+# before the 2s poll saw it. That turned empty bids into "rewarded ad did not
+# open" rounds that sat out the full 180s window (26 of them in one 12-29 run,
+# ~78 minutes wasted). Return the newest matching line instead of a count so
+# the check still works after the ring buffer starts evicting old lines:
+# any new empty bid changes the tail line, and no new bid leaves it alone.
+ad_no_fill_last() {
+  adb_quick logcat -d -v threadtime -s OctopusRewardLoader:V 2>/dev/null \
+    | grep -E 'onRewardVideoAdFailedToLoad:(80100|80003)' | tail -n 1 || true
 }
 
 capture_ui() {
@@ -509,11 +514,20 @@ mobile_done="false"
 # remaining 17m were thrown away because the phase never ran again.)
 run_mobile_phase() {
   local suffix="${1:-}"
-  local consecutive_fail=0 round=0 tag before next_now misses_before misses_now verified after poll
+  local consecutive_fail=0 cooldown_stage=0 round=0 tag before next_now misses_before verified after poll
+  local ad_opened no_fill attempt ad_button wait_seconds misses_now
   adb_run shell svc power stayon true >/dev/null 2>&1 || true
   enter_mobile_page "start-mobile-activity${suffix}.txt"
   sleep 90
   capture_ui "screen-mobile-reward${suffix}"
+  # Log where the reward button actually sits: 3.20.10 moved UIADSubmit from
+  # y=688..804 to y=751..867, and a hardcoded 540,746 tap then missed it for
+  # two full runs (50 rounds, 0/7, no 80100 ever logged).
+  if ad_button="$(resource_center "$out/screen-mobile-reward${suffix}.xml" UIADSubmit)"; then
+    echo "mobile_ad_button=$ad_button" | tee -a "$out/probe-status.txt"
+  else
+    echo "::warning::UIADSubmit not found on the mobile reward page; using fallback taps" | tee -a "$out/probe-status.txt"
+  fi
 
   while (( mobile_ok < mobile_planned )); do
     round=$((round + 1))
@@ -523,7 +537,12 @@ run_mobile_phase() {
       break
     fi
     if (( consecutive_fail >= 3 )); then
-      fail_cooldown 300
+      # Same graduated backoff as the PC loop. A flat 300s pause after every
+      # three empty bids turned a 25-round mobile phase into 2.5 hours.
+      cooldown_stage=$((cooldown_stage + 1))
+      wait_seconds=$(( 30 + cooldown_stage * 30 ))
+      if (( wait_seconds > 120 )); then wait_seconds=120; fi
+      fail_cooldown "$wait_seconds"
       consecutive_fail=1
       if ! mobile_time_left; then break; fi
     fi
@@ -540,18 +559,56 @@ run_mobile_phase() {
       break
     fi
 
-    misses_before="$(ad_no_fill_count)"
-    adb_run shell input tap 540 746
-    sleep 15
-    capture_screen "screen-mobile-ad-started-$tag"
-    # Same early exit as the PC loop: once the SDK has answered 80100 there is
-    # no video coming, so skip the 60s watch window instead of burning it.
-    misses_now="$(ad_no_fill_count)"
-    if ad_is_open || (( misses_now <= misses_before )); then
-      sleep 60
+    misses_before="$(ad_no_fill_last)"
+    # Tap the button by its live resource bounds, never a fixed coordinate:
+    # the page layout shifts between app builds. Fall back to the label and
+    # only then to the old coordinate.
+    if ! tap_resource UIADSubmit; then
+      if ! tap_resource UIADSubmitText; then
+        echo "mobile_round=$round reward button not found; using legacy 540 746" | tee -a "$out/probe-status.txt"
+        adb_run shell input tap 540 746 || true
+      fi
     fi
-    capture_screen "screen-mobile-ad-finished-$tag"
-    close_reward_ad mobile || true
+    # Wait for the ad activity (or an 80100 answer) instead of sleeping blind:
+    # a tap that opened nothing must fail in under a minute, not burn the 60s
+    # watch window plus the 90s poll for an ad that never started.
+    ad_opened="false"
+    no_fill="false"
+    for attempt in $(seq 1 30); do
+      if ad_is_open; then
+        ad_opened="true"
+        break
+      fi
+      misses_now="$(ad_no_fill_last)"
+      if [[ -n "$misses_now" && "$misses_now" != "$misses_before" ]]; then
+        sleep 4
+        if ad_is_open; then
+          ad_opened="true"
+          break
+        fi
+        no_fill="true"
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$ad_opened" == "true" ]]; then
+      capture_screen "screen-mobile-ad-started-$tag"
+      sleep 60
+      capture_screen "screen-mobile-ad-finished-$tag"
+      close_reward_ad mobile || true
+    else
+      consecutive_fail=$((consecutive_fail + 1))
+      if [[ "$no_fill" == "true" ]]; then
+        echo "mobile_round=$round no fill (80100) (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
+      else
+        echo "mobile_round=$round tap did not open an ad (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
+      fi
+      collect_diagnostics "mobile-fail-$tag"
+      adb_run shell am force-stop "$package_name" || true
+      enter_mobile_page "restart-mobile-$tag.txt"
+      sleep 30
+      continue
+    fi
 
     verified="false"
     for poll in $(seq 1 9); do
@@ -569,6 +626,7 @@ run_mobile_phase() {
     if [[ "$verified" == "true" ]]; then
       mobile_ok=$((mobile_ok + 1))
       consecutive_fail=0
+      cooldown_stage=0
       echo "mobile_round=$round verified watch=$after" | tee -a "$out/probe-status.txt"
       # A verified round needs no forensic screenshots; keep only the XML
       # trail so a 5-hour run does not eat the account's 0.5GB storage quota.
@@ -815,9 +873,9 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
       continue
     fi
 
-    # Count the SDK's empty-bid answers before the tap, so anything above this
-    # baseline belongs to this request (no need to clear the buffer).
-    misses_before="$(ad_no_fill_count)"
+    # Record the newest empty-bid line before the tap; any new 80100 answer
+    # changes it (no need to clear the buffer).
+    misses_before="$(ad_no_fill_last)"
     tap_resource UIADSubmit || true
     ad_opened="false"
     no_fill="false"
@@ -826,7 +884,8 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
         ad_opened="true"
         break
       fi
-      if (( $(ad_no_fill_count) > misses_before )); then
+      misses_now="$(ad_no_fill_last)"
+      if [[ -n "$misses_now" && "$misses_now" != "$misses_before" ]]; then
         # One last look before giving up: the SDK occasionally retries on its
         # own and opens a second request a few seconds later.
         sleep 4

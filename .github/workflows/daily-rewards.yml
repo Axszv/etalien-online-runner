@@ -24,7 +24,7 @@ on:
         default: "19500"
         type: string
       attempt:
-        description: "Internal: 2 marks an automatic catch-up run (leave at 1)"
+        description: "Internal: 2+ marks an automatic catch-up run (leave at 1)"
         required: false
         default: "1"
         type: string
@@ -267,11 +267,12 @@ jobs:
 
       # A dead ad source in one container has recovered every single time a
       # fresh container was started, so retry automatically while there is
-      # still time before the 16:00 UTC reset. Up to two catch-ups per day
-      # (attempt 2, then 3): 12-25 and 12-26 both failed twice because the
-      # first catch-up burned its early dry streak and quit with hours left.
+      # still time before the 16:00 UTC reset. Up to three catch-ups per day
+      # (attempt 2, 3, 4): the budget formula keeps each one inside the window
+      # before the reset, and a fourth attempt only happens when an earlier
+      # run ended early with time still on the clock.
       - name: Auto catch-up on unfinished ladder
-        if: failure() && steps.ads.outcome == 'failure' && inputs.attempt != '3'
+        if: failure() && steps.ads.outcome == 'failure' && inputs.attempt != '4'
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           ATTEMPT: ${{ inputs.attempt }}
