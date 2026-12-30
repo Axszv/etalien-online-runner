@@ -16,7 +16,7 @@ jobs:
           TOKEN: ${{ secrets.REPO_VISIBILITY_TOKEN }}
         run: |
           set -e
-          for repo in web-auto epic-kiosk glacc-online-runner tg-auto-sign-action; do
+          for repo in web-auto epic-kiosk glacc-online-runner tg-auto-sign-action WorkBuddy-Daily; do
             code=$(curl -sS -o /tmp/resp.json -w '%{http_code}' -X PATCH \
               -H "Authorization: Bearer $TOKEN" \
               -H "Accept: application/vnd.github+json" \
