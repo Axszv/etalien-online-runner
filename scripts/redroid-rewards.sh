@@ -24,6 +24,10 @@ container="redroid"
 mobile_ads="${ETALIEN_MOBILE_ADS:-0}"
 pc_ads="${ETALIEN_PC_ADS:-0}"
 total_budget="${ETALIEN_TOTAL_BUDGET:-4500}"
+# How long a rewarded ad is left playing before the close attempt. The
+# default 75s covers the longer 3.20.12 ads; the early-close experiment
+# overrides it to test whether a partial view still earns the reward.
+ad_wait="${ETALIEN_AD_WAIT:-75}"
 deadline=$((SECONDS + total_budget))
 # The mobile ladder and the PC ladder share one wall-clock budget. A bad ad
 # day can make the mobile phase burn most of it (run 34813029551: 2h13m for
@@ -65,6 +69,13 @@ collect_diagnostics() {
     | redact_stream > "$out/activities-$tag.txt" || true
   adb_quick logcat -d -v threadtime -t 5000 2>/dev/null \
     | redact_stream > "$out/logcat-$tag.txt" || true
+  # The app's own file logger (ETLogUtil) records the reward callback verdict
+  # (onRewardArrived isRewardValid/transId, backup result) that never reaches
+  # logcat. Opt-in because it can be large.
+  if [[ "${ETALIEN_COLLECT_APP_LOGS:-0}" == "1" ]]; then
+    docker exec "$container" sh -c 'for f in /data/user/0/com.etalien.booster/files/logs/*; do echo "== $f"; cat "$f"; done' 2>/dev/null \
+      | redact_stream > "$out/app-logs-$tag.txt" || true
+  fi
   # Ad-SDK verdict lines go to stdout as well so failure causes survive
   # artifact expiry and stay visible in the run log itself.
   grep -aiE '80100|102006|no.?bid|no_?fill|RewardVideo|KsReward|onAdError|onRewardVerify|reward.*fail' \
@@ -649,9 +660,8 @@ run_mobile_phase() {
       # Match the PC watch window (75s): 3.20.12 serves longer rewarded ads
       # (Sigmob / Kuaishou), and closing at 60s killed the app before the
       # reward callback fired (12-31 round 1 ended in hard_close_ad, 0/7).
-      sleep 15
-      sleep 30
-      sleep 30
+      # ETALIEN_AD_WAIT shortens the window for the early-close experiment.
+      sleep "$ad_wait"
       capture_screen "screen-mobile-ad-finished-$tag"
       # Give the ad several graceful close chances before force-stopping the
       # app: an early kill can drop a reward that was about to be granted.
@@ -990,11 +1000,7 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
     fi
 
     capture_screen "screen-pc-ad-started-$round"
-    sleep 15
-    capture_screen "screen-pc-ad-15s-$round"
-    sleep 30
-    capture_screen "screen-pc-ad-45s-$round"
-    sleep 30
+    sleep "$ad_wait"
     capture_screen "screen-pc-ad-finished-$round"
 
     close_reward_ad pc || true
