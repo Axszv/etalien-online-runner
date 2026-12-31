@@ -131,8 +131,8 @@ jobs:
         env:
           ETALIEN_DVC: ${{ secrets.ETALIEN_TEST_DVC }}
           ETALIEN_CHANNEL: 'official'
-          ETALIEN_MOBILE_ADS: ${{ vars.PROBE_MOBILE_ADS || '2' }}
-          ETALIEN_PC_ADS: ${{ vars.PROBE_PC_ADS || '0' }}
+          ETALIEN_MOBILE_ADS: ${{ vars.PROBE_MOBILE_ADS || '0' }}
+          ETALIEN_PC_ADS: ${{ vars.PROBE_PC_ADS || '1' }}
           ETALIEN_AD_WAIT: ${{ vars.PROBE_AD_WAIT || '75' }}
           ETALIEN_AD_KILL: '0'
           ETALIEN_AD_TIMING: '1'

@@ -128,6 +128,16 @@ protocol_value() {
   node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const v=d[process.argv[2]]; console.log(v===undefined?"":v);' "$1" "$2"
 }
 
+# Protocol-side PC ladder progress: faster and more reliable than parsing
+# uiautomator dumps for the per-stage x/9 counters.
+pc_watch_snapshot() {
+  node scripts/pc-watch.mjs > "$1" 2> "$out/pc-watch-error.txt"
+}
+
+pc_watch_value() {
+  node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const v=d[process.argv[2]]; console.log(v===undefined?"":v);' "$1" "$2"
+}
+
 ad_is_open() {
   local dump
   dump="$(adb_quick shell dumpsys activity activities 2>/dev/null || true)"
@@ -1001,6 +1011,11 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
     # Record the newest empty-bid line before the tap; any new 80100 answer
     # changes it (no need to clear the buffer).
     misses_before="$(ad_no_fill_last)"
+    pc_watched_before="0"
+    if pc_watch_snapshot "$out/pc-watch-before-$round.json"; then
+      pc_watched_before="$(pc_watch_value "$out/pc-watch-before-$round.json" watched)"
+    fi
+    pc_watched_before="${pc_watched_before:-0}"
     tap_resource UIADSubmit || true
     ad_opened="false"
     no_fill="false"
@@ -1041,10 +1056,36 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
     fi
 
     capture_screen "screen-pc-ad-started-$round"
-    sleep "$ad_wait"
-    capture_screen "screen-pc-ad-finished-$round"
+    if [[ "${ETALIEN_AD_TIMING:-0}" == "1" ]]; then
+      # Reward-timing mode: poll the PC config until the watched count moves,
+      # then stop the app at once. The old fixed 75s wait plus UI polling was
+      # the slowest part of the PC ladder.
+      timing_start=$SECONDS
+      timing_arrived="false"
+      while (( SECONDS - timing_start < 60 )); do
+        sleep 3
+        if pc_watch_snapshot "$out/pc-watch-timing-$round.json"; then
+          timing_watched="$(pc_watch_value "$out/pc-watch-timing-$round.json" watched)"
+          timing_watched="${timing_watched:-$pc_watched_before}"
+          if (( timing_watched > pc_watched_before )); then
+            timing_arrived="true"
+            echo "pc-reward-arrived after $((SECONDS - timing_start))s (watched $pc_watched_before->$timing_watched)" | tee -a "$out/probe-status.txt"
+            break
+          fi
+        fi
+      done
+      if [[ "$timing_arrived" != "true" ]]; then
+        echo "pc-reward-timing: not credited within 60s" | tee -a "$out/probe-status.txt"
+      fi
+      adb_run shell am force-stop "$package_name" || true
+      sleep 3
+      return_to_pc_page
+    else
+      sleep "$ad_wait"
+      capture_screen "screen-pc-ad-finished-$round"
 
-    close_reward_ad pc || true
+      close_reward_ad pc || true
+    fi
 
     verified="false"
     for poll in $(seq 1 6); do
