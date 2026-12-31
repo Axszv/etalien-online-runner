@@ -186,8 +186,7 @@ capture_screen() {
 # hit the end-card landing link instead of the close control, so prefer
 # KEYCODE_BACK (Kuaishou's end card consumes it) and only tap the top-right
 # close corner when the overlay is still up afterward.
-close_reward_ad() {
-  local mode="$1"
+dismiss_reward_ad() {
   local attempt
   for attempt in 1 2 3; do
     adb_run shell input keyevent 4 || true
@@ -197,6 +196,14 @@ close_reward_ad() {
     sleep 4
     ad_is_open || return 0
   done
+  return 1
+}
+
+close_reward_ad() {
+  local mode="$1"
+  if dismiss_reward_ad; then
+    return 0
+  fi
   hard_close_ad "$mode"
 }
 
@@ -242,6 +249,25 @@ tap_resource() {
   capture_ui "$name"
   coordinates="$(resource_center "$out/$name.xml" "$id")" || return 1
   adb_run shell input tap $coordinates
+}
+
+# The mobile reward page runs looping animations, so uiautomator dump often
+# fails there with "could not get idle state" once the page has warmed up
+# (12-31: the first dump worked, every dump after the first ad failed). A tap
+# must therefore not depend on a fresh dump every round: resolve the button
+# once, cache its centre in mobile_button_coords, and reuse it across rounds
+# and passes. Refresh it whenever a dump does succeed.
+mobile_button_coords=""
+refresh_mobile_button_coords() {
+  local xml="$1"
+  local coords
+  [[ -s "$xml" ]] || return 1
+  if coords="$(resource_center "$xml" UIADSubmit 2>/dev/null)" \
+      || coords="$(resource_center "$xml" UIADSubmitText 2>/dev/null)"; then
+    mobile_button_coords="$coords"
+    return 0
+  fi
+  return 1
 }
 
 # Tap a node by its visible label. System dialogs use android:id/button1 and
@@ -442,6 +468,12 @@ adb_run shell getprop > "$out/getprop.txt"
 } | tee "$out/environment.txt"
 
 adb_run install -r "$apk" | tee "$out/install.txt"
+# Kill system animations: uiautomator dump refuses to return while a view is
+# animating ("ERROR: could not get idle state"), and the reward pages run
+# looping button/progress animations. With these at 0 the dumps stay reliable.
+adb_run shell settings put global window_animation_scale 0 || true
+adb_run shell settings put global transition_animation_scale 0 || true
+adb_run shell settings put global animator_duration_scale 0 || true
 adb_run logcat -c
 
 capture_ui screen-initial
@@ -515,18 +547,38 @@ mobile_done="false"
 run_mobile_phase() {
   local suffix="${1:-}"
   local consecutive_fail=0 cooldown_stage=0 round=0 tag before next_now misses_before verified after poll
-  local ad_opened no_fill attempt ad_button wait_seconds misses_now
+  local ad_opened no_fill attempt version wait_seconds misses_now
   adb_run shell svc power stayon true >/dev/null 2>&1 || true
   enter_mobile_page "start-mobile-activity${suffix}.txt"
   sleep 90
   capture_ui "screen-mobile-reward${suffix}"
-  # Log where the reward button actually sits: 3.20.10 moved UIADSubmit from
-  # y=688..804 to y=751..867, and a hardcoded 540,746 tap then missed it for
-  # two full runs (50 rounds, 0/7, no 80100 ever logged).
-  if ad_button="$(resource_center "$out/screen-mobile-reward${suffix}.xml" UIADSubmit)"; then
-    echo "mobile_ad_button=$ad_button" | tee -a "$out/probe-status.txt"
+  # Resolve the reward button once and cache it: the mobile page runs looping
+  # animations, so later uiautomator dumps often fail with "could not get idle
+  # state" (12-31: the first dump worked, every dump after the first ad failed,
+  # and the legacy 540,746 fallback missed the 3.20.12 button at 540,809 for
+  # 50 rounds). 3.20.10 moved UIADSubmit from y=688..804 to y=751..867.
+  if refresh_mobile_button_coords "$out/screen-mobile-reward${suffix}.xml"; then
+    echo "mobile_ad_button=$mobile_button_coords" | tee -a "$out/probe-status.txt"
+  elif [[ -n "$mobile_button_coords" ]]; then
+    echo "mobile_ad_button=$mobile_button_coords (cached)" | tee -a "$out/probe-status.txt"
   else
-    echo "::warning::UIADSubmit not found on the mobile reward page; using fallback taps" | tee -a "$out/probe-status.txt"
+    for attempt in 1 2 3; do
+      sleep 15
+      capture_ui "screen-mobile-reward${suffix}-retry$attempt"
+      if refresh_mobile_button_coords "$out/screen-mobile-reward${suffix}-retry$attempt.xml"; then
+        echo "mobile_ad_button=$mobile_button_coords (retry $attempt)" | tee -a "$out/probe-status.txt"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$mobile_button_coords" ]]; then
+    version="$(adb_run shell dumpsys package "$package_name" 2>/dev/null \
+      | grep -m1 versionName | cut -d= -f2 | tr -d '\r')"
+    case "$version" in
+      3.20.*) mobile_button_coords="540 809" ;;
+      *) mobile_button_coords="540 746" ;;
+    esac
+    echo "::warning::no UI dump for the mobile reward button; using $version layout fallback ($mobile_button_coords)" | tee -a "$out/probe-status.txt"
   fi
 
   while (( mobile_ok < mobile_planned )); do
@@ -560,10 +612,11 @@ run_mobile_phase() {
     fi
 
     misses_before="$(ad_no_fill_last)"
-    # Tap the button by its live resource bounds, never a fixed coordinate:
-    # the page layout shifts between app builds. Fall back to the label and
-    # only then to the old coordinate.
-    if ! tap_resource UIADSubmit; then
+    # Tap the cached button centre. Only fall back to a live dump when no
+    # coordinate is known yet; the dump is unreliable on this page.
+    if [[ -n "$mobile_button_coords" ]]; then
+      adb_run shell input tap $mobile_button_coords || true
+    elif ! tap_resource UIADSubmit; then
       if ! tap_resource UIADSubmitText; then
         echo "mobile_round=$round reward button not found; using legacy 540 746" | tee -a "$out/probe-status.txt"
         adb_run shell input tap 540 746 || true
@@ -593,15 +646,36 @@ run_mobile_phase() {
     done
     if [[ "$ad_opened" == "true" ]]; then
       capture_screen "screen-mobile-ad-started-$tag"
-      sleep 60
+      # Match the PC watch window (75s): 3.20.12 serves longer rewarded ads
+      # (Sigmob / Kuaishou), and closing at 60s killed the app before the
+      # reward callback fired (12-31 round 1 ended in hard_close_ad, 0/7).
+      sleep 15
+      sleep 30
+      sleep 30
       capture_screen "screen-mobile-ad-finished-$tag"
-      close_reward_ad mobile || true
+      # Give the ad several graceful close chances before force-stopping the
+      # app: an early kill can drop a reward that was about to be granted.
+      if ! dismiss_reward_ad; then
+        for attempt in 1 2; do
+          sleep 10
+          if dismiss_reward_ad; then break; fi
+        done
+      fi
+      if ad_is_open; then
+        hard_close_ad mobile || true
+      fi
     else
       consecutive_fail=$((consecutive_fail + 1))
       if [[ "$no_fill" == "true" ]]; then
         echo "mobile_round=$round no fill (80100) (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
       else
         echo "mobile_round=$round tap did not open an ad (consecutive_fail=$consecutive_fail)" | tee -a "$out/probe-status.txt"
+        # Maybe the button moved in a new build: refresh the cached position
+        # if a dump happens to succeed, otherwise keep the last known one.
+        capture_ui "refresh-mobile-$tag"
+        if refresh_mobile_button_coords "$out/refresh-mobile-$tag.xml"; then
+          echo "mobile_ad_button=$mobile_button_coords (refreshed)" | tee -a "$out/probe-status.txt"
+        fi
       fi
       collect_diagnostics "mobile-fail-$tag"
       adb_run shell am force-stop "$package_name" || true
