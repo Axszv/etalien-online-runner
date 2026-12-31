@@ -661,6 +661,31 @@ run_mobile_phase() {
       # (Sigmob / Kuaishou), and closing at 60s killed the app before the
       # reward callback fired (12-31 round 1 ended in hard_close_ad, 0/7).
       # ETALIEN_AD_WAIT shortens the window for the early-close experiment.
+      if [[ "${ETALIEN_AD_TIMING:-0}" == "1" ]]; then
+        # Reward-timing experiment: poll the protocol while the ad is still
+        # on screen and report how many seconds after the ad opened the
+        # watch counter moved. This tells us the earliest safe close point.
+        timing_start=$SECONDS
+        timing_arrived="false"
+        while (( SECONDS - timing_start < 150 )); do
+          sleep 3
+          if protocol_snapshot "$out/activity-timing-$tag.json" 2>/dev/null; then
+            timing_watch="$(protocol_value "$out/activity-timing-$tag.json" userWatchCnt)"
+            timing_watch="${timing_watch:-$before}"
+            if (( timing_watch > before )); then
+              timing_arrived="true"
+              echo "reward-arrived after $((SECONDS - timing_start))s (watch $before->$timing_watch)" | tee -a "$out/probe-status.txt"
+              break
+            fi
+          fi
+        done
+        if [[ "$timing_arrived" != "true" ]]; then
+          echo "reward-timing: not credited within 150s" | tee -a "$out/probe-status.txt"
+        fi
+        if ! dismiss_reward_ad; then
+          hard_close_ad mobile || true
+        fi
+      else
       sleep "$ad_wait"
       if [[ "${ETALIEN_AD_KILL:-0}" == "1" ]]; then
         # Early-kill experiment: stop the app right after the short wait
@@ -683,6 +708,7 @@ run_mobile_phase() {
         if ad_is_open; then
           hard_close_ad mobile || true
         fi
+      fi
       fi
     else
       consecutive_fail=$((consecutive_fail + 1))
