@@ -662,12 +662,14 @@ run_mobile_phase() {
       # reward callback fired (12-31 round 1 ended in hard_close_ad, 0/7).
       # ETALIEN_AD_WAIT shortens the window for the early-close experiment.
       if [[ "${ETALIEN_AD_TIMING:-0}" == "1" ]]; then
-        # Reward-timing experiment: poll the protocol while the ad is still
-        # on screen and report how many seconds after the ad opened the
-        # watch counter moved. This tells us the earliest safe close point.
+        # Reward-timing mode: poll the protocol while the ad is still on
+        # screen. Once the watch counter moves the reward is already
+        # credited, so the app can be stopped immediately instead of waiting
+        # out the full 75s window. 60s is well past the observed ~16s
+        # credit time; an ad that has not credited by then is retried.
         timing_start=$SECONDS
         timing_arrived="false"
-        while (( SECONDS - timing_start < 150 )); do
+        while (( SECONDS - timing_start < 60 )); do
           sleep 3
           if protocol_snapshot "$out/activity-timing-$tag.json" 2>/dev/null; then
             timing_watch="$(protocol_value "$out/activity-timing-$tag.json" userWatchCnt)"
@@ -680,11 +682,14 @@ run_mobile_phase() {
           fi
         done
         if [[ "$timing_arrived" != "true" ]]; then
-          echo "reward-timing: not credited within 150s" | tee -a "$out/probe-status.txt"
+          echo "reward-timing: not credited within 60s" | tee -a "$out/probe-status.txt"
         fi
-        if ! dismiss_reward_ad; then
-          hard_close_ad mobile || true
-        fi
+        # The reward is already credited (or the window expired): stop the
+        # app at once and reopen the reward page for the next round.
+        adb_run shell am force-stop "$package_name" || true
+        sleep 3
+        enter_mobile_page "timing-reenter-$tag.txt"
+        sleep 10
       else
       sleep "$ad_wait"
       if [[ "${ETALIEN_AD_KILL:-0}" == "1" ]]; then
