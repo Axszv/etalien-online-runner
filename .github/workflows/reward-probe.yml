@@ -104,21 +104,42 @@ jobs:
           echo "using $apk from $url ($(stat -c%s "$apk") bytes)"
           echo "ETALIEN_APK=$apk" >> "$GITHUB_ENV"
 
+      # Log in with the dedicated test account instead of the main account's
+      # session so the experiment never consumes the main ladder's quota.
+      - name: Login test account (early-close mode)
+        if: steps.mode.outputs.mode == 'early-close'
+        env:
+          ETALIEN_PHONE: ${{ secrets.ETALIEN_TEST_PHONE }}
+          ETALIEN_PASSWORD: ${{ secrets.ETALIEN_TEST_PASSWORD }}
+        shell: bash
+        run: |
+          set +e
+          out="$(node scripts/renew-token.mjs 2>&1)"
+          code=$?
+          token="$(sed -n 's/^token=//p' <<<"$out" | head -n 1)"
+          if [[ -z "$token" ]]; then
+            echo "test account login failed (exit $code)"
+            echo "$out" | grep -avE '^token=' | tail -n 8
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "test account login ok"
+          echo "ETALIEN_TOKEN=$token" >> "$GITHUB_ENV"
+
       - name: Early-close ad experiment
         if: steps.mode.outputs.mode == 'early-close'
         env:
-          ETALIEN_TOKEN: ${{ secrets.ETALIEN_TOKEN }}
-          ETALIEN_DVC: ${{ secrets.ETALIEN_DVC }}
-          ETALIEN_CHANNEL: ${{ secrets.ETALIEN_CHANNEL }}
+          ETALIEN_DVC: ${{ secrets.ETALIEN_TEST_DVC }}
+          ETALIEN_CHANNEL: 'official'
           ETALIEN_MOBILE_ADS: ${{ vars.PROBE_MOBILE_ADS || '1' }}
-          ETALIEN_PC_ADS: ${{ vars.PROBE_PC_ADS || '1' }}
+          ETALIEN_PC_ADS: ${{ vars.PROBE_PC_ADS || '0' }}
           ETALIEN_AD_WAIT: ${{ vars.PROBE_AD_WAIT || '12' }}
-          ETALIEN_TOTAL_BUDGET: '1500'
+          ETALIEN_TOTAL_BUDGET: '900'
           ETALIEN_COLLECT_APP_LOGS: '1'
         shell: bash
         run: |
           set +e
-          timeout --kill-after=15s 20m bash scripts/redroid-rewards.sh \
+          timeout --kill-after=15s 15m bash scripts/redroid-rewards.sh \
             "$ETALIEN_APK" diagnostics
           probe_code=$?
           pkill -9 adb || true
