@@ -1,0 +1,165 @@
+name: etalien-reward-probe
+
+# Experiment-branch workflow. It never runs on main and never touches the
+# scheduled reward workflow. The mode is read from experiments/mode.txt:
+#   backup       read-only protocol probe (forged trans_id backup requests)
+#   early-close  Redroid run that closes each rewarded ad after a short wait
+#                and checks whether the ladder still credits it
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read probe mode
+        id: mode
+        run: |
+          mode="$(tr -d '[:space:]' < experiments/mode.txt 2>/dev/null || true)"
+          echo "mode=${mode:-backup}" >> "$GITHUB_OUTPUT"
+          echo "probe mode: ${mode:-backup}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Probe reward protocol (backup mode)
+        if: steps.mode.outputs.mode == 'backup'
+        env:
+          ETALIEN_TOKEN: ${{ secrets.ETALIEN_TOKEN }}
+          ETALIEN_DVC: ${{ secrets.ETALIEN_DVC }}
+          ETALIEN_CHANNEL: ${{ secrets.ETALIEN_CHANNEL }}
+        run: node scripts/probe-reward-api.mjs
+
+      - name: Install native ARM host tools (early-close mode)
+        if: steps.mode.outputs.mode == 'early-close'
+        shell: bash
+        run: |
+          mkdir -p diagnostics
+          sudo apt-get update
+          sudo apt-get install -y adb jq
+          uname -a | tee diagnostics/host.txt
+          docker version | tee diagnostics/docker-version.txt
+
+      - name: Enable Android Binder devices (early-close mode)
+        if: steps.mode.outputs.mode == 'early-close'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if ! sudo modprobe binder_linux; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe binder_linux
+          fi
+          find /sys/module/binder_linux/parameters -maxdepth 1 -type f \
+            -exec sh -c 'printf "%s=" "$1"; cat "$1"' sh {} \; \
+            | tee diagnostics/binder.txt
+
+      - name: Start native ARM64 Redroid (early-close mode)
+        if: steps.mode.outputs.mode == 'early-close'
+        shell: bash
+        run: |
+          docker pull redroid/redroid:12.0.0_64only-latest
+          docker run -d --name redroid --privileged \
+            -p 5555:5555 \
+            redroid/redroid:12.0.0_64only-latest \
+            androidboot.redroid_width=1080 \
+            androidboot.redroid_height=2280 \
+            androidboot.redroid_dpi=420 \
+            androidboot.redroid_gpu_mode=guest \
+            ro.product.model=25060RK16C \
+            ro.product.brand=REDMI \
+            ro.product.manufacturer=REDMI
+
+      - name: Wait for Android inside Redroid (early-close mode)
+        if: steps.mode.outputs.mode == 'early-close'
+        shell: bash
+        run: bash scripts/redroid-container-probe.sh diagnostics
+
+      - name: Resolve APK fixture (early-close mode)
+        if: steps.mode.outputs.mode == 'early-close'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          apk="artifacts/android_ETAPP_latest.apk"
+          url=""
+          if resp="$(curl -fsS -m 30 -X POST \
+              https://api.et-api.com/v2/booster/app/update/info/get \
+              -H 'content-type: application/json' \
+              -H 'x-eta: os=2&ver=1.0.0&dvc=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF&ch=h5' \
+              -d '{"os":"Mobile"}' 2>/dev/null)"; then
+            url="$(printf '%s' "$resp" | jq -r '.download_url // empty')"
+          fi
+          if [[ -z "$url" ]]; then
+            url="https://file.et-cdn.com/upd/android/ETAPP_v3.20.12.apk"
+          fi
+          curl -fsSL -m 300 -o "$apk" "$url"
+          echo "using $apk from $url ($(stat -c%s "$apk") bytes)"
+          echo "ETALIEN_APK=$apk" >> "$GITHUB_ENV"
+
+      # Log in with the dedicated test account instead of the main account's
+      # session so the experiment never consumes the main ladder's quota.
+      - name: Login test account (early-close mode)
+        if: steps.mode.outputs.mode == 'early-close'
+        env:
+          ETALIEN_PHONE: ${{ secrets.ETALIEN_TEST_PHONE }}
+          ETALIEN_PASSWORD: ${{ secrets.ETALIEN_TEST_PASSWORD }}
+        shell: bash
+        run: |
+          set +e
+          out="$(node scripts/renew-token.mjs 2>&1)"
+          code=$?
+          token="$(sed -n 's/^token=//p' <<<"$out" | head -n 1)"
+          if [[ -z "$token" ]]; then
+            echo "test account login failed (exit $code)"
+            echo "$out" | grep -avE '^token=' | tail -n 8
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "test account login ok"
+          echo "ETALIEN_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Early-close ad experiment
+        if: steps.mode.outputs.mode == 'early-close'
+        env:
+          ETALIEN_DVC: ${{ secrets.ETALIEN_TEST_DVC }}
+          ETALIEN_CHANNEL: 'official'
+          ETALIEN_MOBILE_ADS: ${{ vars.PROBE_MOBILE_ADS || '0' }}
+          ETALIEN_PC_ADS: ${{ vars.PROBE_PC_ADS || '1' }}
+          ETALIEN_AD_WAIT: ${{ vars.PROBE_AD_WAIT || '75' }}
+          ETALIEN_AD_KILL: '0'
+          ETALIEN_AD_TIMING: '1'
+          ETALIEN_TOTAL_BUDGET: '900'
+          ETALIEN_COLLECT_APP_LOGS: '1'
+        shell: bash
+        run: |
+          set +e
+          timeout --kill-after=15s 15m bash scripts/redroid-rewards.sh \
+            "$ETALIEN_APK" diagnostics
+          probe_code=$?
+          pkill -9 adb || true
+          exit "$probe_code"
+
+      - name: Collect Redroid logs (early-close mode)
+        if: always() && steps.mode.outputs.mode == 'early-close'
+        shell: bash
+        run: |
+          docker ps -a --no-trunc > diagnostics/docker-ps.txt 2>&1 || true
+          docker logs --timestamps redroid > diagnostics/redroid.log 2>&1 || true
+          timeout --kill-after=2s 15s docker exec redroid \
+            /system/bin/logcat -b all -d \
+            > diagnostics/container-logcat.txt 2>&1 || true
+
+      - name: Upload probe evidence (early-close mode)
+        if: always() && steps.mode.outputs.mode == 'early-close'
+        uses: actions/upload-artifact@v4
+        with:
+          name: etalien-reward-probe-${{ github.run_id }}
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7

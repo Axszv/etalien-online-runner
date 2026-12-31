@@ -24,6 +24,10 @@ container="redroid"
 mobile_ads="${ETALIEN_MOBILE_ADS:-0}"
 pc_ads="${ETALIEN_PC_ADS:-0}"
 total_budget="${ETALIEN_TOTAL_BUDGET:-4500}"
+# How long a rewarded ad is left playing before the close attempt. The
+# default 75s covers the longer 3.20.12 ads; the early-close experiment
+# overrides it to test whether a partial view still earns the reward.
+ad_wait="${ETALIEN_AD_WAIT:-75}"
 deadline=$((SECONDS + total_budget))
 # The mobile ladder and the PC ladder share one wall-clock budget. A bad ad
 # day can make the mobile phase burn most of it (run 34813029551: 2h13m for
@@ -65,6 +69,13 @@ collect_diagnostics() {
     | redact_stream > "$out/activities-$tag.txt" || true
   adb_quick logcat -d -v threadtime -t 5000 2>/dev/null \
     | redact_stream > "$out/logcat-$tag.txt" || true
+  # The app's own file logger (ETLogUtil) records the reward callback verdict
+  # (onRewardArrived isRewardValid/transId, backup result) that never reaches
+  # logcat. Opt-in because it can be large.
+  if [[ "${ETALIEN_COLLECT_APP_LOGS:-0}" == "1" ]]; then
+    docker exec "$container" sh -c 'for f in /data/user/0/com.etalien.booster/files/logs/*; do echo "== $f"; cat "$f"; done' 2>/dev/null \
+      | redact_stream > "$out/app-logs-$tag.txt" || true
+  fi
   # Ad-SDK verdict lines go to stdout as well so failure causes survive
   # artifact expiry and stay visible in the run log itself.
   grep -aiE '80100|102006|no.?bid|no_?fill|RewardVideo|KsReward|onAdError|onRewardVerify|reward.*fail' \
@@ -114,6 +125,16 @@ protocol_snapshot() {
 }
 
 protocol_value() {
+  node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const v=d[process.argv[2]]; console.log(v===undefined?"":v);' "$1" "$2"
+}
+
+# Protocol-side PC ladder progress: faster and more reliable than parsing
+# uiautomator dumps for the per-stage x/9 counters.
+pc_watch_snapshot() {
+  node scripts/pc-watch.mjs > "$1" 2> "$out/pc-watch-error.txt"
+}
+
+pc_watch_value() {
   node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const v=d[process.argv[2]]; console.log(v===undefined?"":v);' "$1" "$2"
 }
 
@@ -649,20 +670,60 @@ run_mobile_phase() {
       # Match the PC watch window (75s): 3.20.12 serves longer rewarded ads
       # (Sigmob / Kuaishou), and closing at 60s killed the app before the
       # reward callback fired (12-31 round 1 ended in hard_close_ad, 0/7).
-      sleep 15
-      sleep 30
-      sleep 30
-      capture_screen "screen-mobile-ad-finished-$tag"
-      # Give the ad several graceful close chances before force-stopping the
-      # app: an early kill can drop a reward that was about to be granted.
-      if ! dismiss_reward_ad; then
-        for attempt in 1 2; do
-          sleep 10
-          if dismiss_reward_ad; then break; fi
+      # ETALIEN_AD_WAIT shortens the window for the early-close experiment.
+      if [[ "${ETALIEN_AD_TIMING:-1}" == "1" ]]; then
+        # Reward-timing mode: poll the protocol while the ad is still on
+        # screen. Once the watch counter moves the reward is already
+        # credited, so the app can be stopped immediately instead of waiting
+        # out the full 75s window. 60s is well past the observed ~16s
+        # credit time; an ad that has not credited by then is retried.
+        timing_start=$SECONDS
+        timing_arrived="false"
+        while (( SECONDS - timing_start < 60 )); do
+          sleep 3
+          if protocol_snapshot "$out/activity-timing-$tag.json" 2>/dev/null; then
+            timing_watch="$(protocol_value "$out/activity-timing-$tag.json" userWatchCnt)"
+            timing_watch="${timing_watch:-$before}"
+            if (( timing_watch > before )); then
+              timing_arrived="true"
+              echo "reward-arrived after $((SECONDS - timing_start))s (watch $before->$timing_watch)" | tee -a "$out/probe-status.txt"
+              break
+            fi
+          fi
         done
+        if [[ "$timing_arrived" != "true" ]]; then
+          echo "reward-timing: not credited within 60s" | tee -a "$out/probe-status.txt"
+        fi
+        # The reward is already credited (or the window expired): stop the
+        # app at once and reopen the reward page for the next round.
+        adb_run shell am force-stop "$package_name" || true
+        sleep 3
+        enter_mobile_page "timing-reenter-$tag.txt"
+        sleep 10
+      else
+      sleep "$ad_wait"
+      if [[ "${ETALIEN_AD_KILL:-0}" == "1" ]]; then
+        # Early-kill experiment: stop the app right after the short wait
+        # instead of waiting for the ad's own close button. A reward that
+        # still lands means the completion report happened before the video
+        # finished; no reward means the ad must run to completion.
+        echo "early-kill: force-stopping after ${ad_wait}s (mobile round $round)" | tee -a "$out/probe-status.txt"
+        adb_run shell am force-stop "$package_name" || true
+        sleep 5
+      else
+        capture_screen "screen-mobile-ad-finished-$tag"
+        # Give the ad several graceful close chances before force-stopping the
+        # app: an early kill can drop a reward that was about to be granted.
+        if ! dismiss_reward_ad; then
+          for attempt in 1 2; do
+            sleep 10
+            if dismiss_reward_ad; then break; fi
+          done
+        fi
+        if ad_is_open; then
+          hard_close_ad mobile || true
+        fi
       fi
-      if ad_is_open; then
-        hard_close_ad mobile || true
       fi
     else
       consecutive_fail=$((consecutive_fail + 1))
@@ -950,6 +1011,11 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
     # Record the newest empty-bid line before the tap; any new 80100 answer
     # changes it (no need to clear the buffer).
     misses_before="$(ad_no_fill_last)"
+    pc_watched_before="0"
+    if pc_watch_snapshot "$out/pc-watch-before-$round.json"; then
+      pc_watched_before="$(pc_watch_value "$out/pc-watch-before-$round.json" watched)"
+    fi
+    pc_watched_before="${pc_watched_before:-0}"
     tap_resource UIADSubmit || true
     ad_opened="false"
     no_fill="false"
@@ -990,14 +1056,36 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
     fi
 
     capture_screen "screen-pc-ad-started-$round"
-    sleep 15
-    capture_screen "screen-pc-ad-15s-$round"
-    sleep 30
-    capture_screen "screen-pc-ad-45s-$round"
-    sleep 30
-    capture_screen "screen-pc-ad-finished-$round"
+    if [[ "${ETALIEN_AD_TIMING:-1}" == "1" ]]; then
+      # Reward-timing mode: poll the PC config until the watched count moves,
+      # then stop the app at once. The old fixed 75s wait plus UI polling was
+      # the slowest part of the PC ladder.
+      timing_start=$SECONDS
+      timing_arrived="false"
+      while (( SECONDS - timing_start < 60 )); do
+        sleep 3
+        if pc_watch_snapshot "$out/pc-watch-timing-$round.json"; then
+          timing_watched="$(pc_watch_value "$out/pc-watch-timing-$round.json" watched)"
+          timing_watched="${timing_watched:-$pc_watched_before}"
+          if (( timing_watched > pc_watched_before )); then
+            timing_arrived="true"
+            echo "pc-reward-arrived after $((SECONDS - timing_start))s (watched $pc_watched_before->$timing_watched)" | tee -a "$out/probe-status.txt"
+            break
+          fi
+        fi
+      done
+      if [[ "$timing_arrived" != "true" ]]; then
+        echo "pc-reward-timing: not credited within 60s" | tee -a "$out/probe-status.txt"
+      fi
+      adb_run shell am force-stop "$package_name" || true
+      sleep 3
+      return_to_pc_page
+    else
+      sleep "$ad_wait"
+      capture_screen "screen-pc-ad-finished-$round"
 
-    close_reward_ad pc || true
+      close_reward_ad pc || true
+    fi
 
     verified="false"
     for poll in $(seq 1 6); do

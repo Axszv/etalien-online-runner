@@ -3,6 +3,7 @@ import { concatBytes, encodeStringField, intField, boolField, messageFields, par
 
 const DEFAULT_BASE_URL = "https://api.et-api.com/";
 const SIGN_VERSION = "2023-08-28";
+const DEFAULT_CLIENT_VERSION = "3.20.12";
 
 function nonce() {
   return crypto.randomUUID().replaceAll("-", "");
@@ -74,10 +75,11 @@ export function decodeApiError(buffer) {
 }
 
 export class EtalienClient {
-  constructor({ token = "", dvc = "", channel = "official", baseUrl = DEFAULT_BASE_URL, fetchImpl = fetch, timeoutMs = Number(process.env.ETALIEN_TIMEOUT_MS || 30000), maxAttempts = Number(process.env.ETALIEN_MAX_ATTEMPTS || 3), retryBaseDelayMs = 2000 } = {}) {
+  constructor({ token = "", dvc = "", channel = "official", baseUrl = process.env.ETALIEN_BASE_URL || DEFAULT_BASE_URL, fetchImpl = fetch, timeoutMs = Number(process.env.ETALIEN_TIMEOUT_MS || 30000), maxAttempts = Number(process.env.ETALIEN_MAX_ATTEMPTS || 3), retryBaseDelayMs = 2000, version = process.env.ETALIEN_VERSION || DEFAULT_CLIENT_VERSION } = {}) {
     this.token = token;
     this.dvc = dvc;
     this.channel = channel;
+    this.version = version;
     this.baseUrl = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
@@ -98,7 +100,7 @@ export class EtalienClient {
     const url = signRequest(method, new URL(path.replace(/^\//, ""), this.baseUrl).toString());
     const headers = {
       "accept": "application/x-protobuf",
-      "x-eta": `os=0&ver=3.13.10&dvc=${this.dvc}&ch=${this.channel}`,
+      "x-eta": `os=0&ver=${this.version}&dvc=${this.dvc}&ch=${this.channel}`,
     };
     if (this.token) headers.authorization = this.token;
     if (body) {
