@@ -1,0 +1,26 @@
+name: etalien-reward-probe
+
+# Manual protocol probe for the rewarded-ad reward path. It runs read-only
+# ladder/duration reads plus a handful of forged backup requests, and never
+# starts Redroid or plays an ad. Kept on an experiment branch only.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Probe reward protocol
+        env:
+          ETALIEN_TOKEN: ${{ secrets.ETALIEN_TOKEN }}
+          ETALIEN_DVC: ${{ secrets.ETALIEN_DVC }}
+          ETALIEN_CHANNEL: ${{ secrets.ETALIEN_CHANNEL }}
+        run: node scripts/probe-reward-api.mjs
