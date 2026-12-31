@@ -662,17 +662,27 @@ run_mobile_phase() {
       # reward callback fired (12-31 round 1 ended in hard_close_ad, 0/7).
       # ETALIEN_AD_WAIT shortens the window for the early-close experiment.
       sleep "$ad_wait"
-      capture_screen "screen-mobile-ad-finished-$tag"
-      # Give the ad several graceful close chances before force-stopping the
-      # app: an early kill can drop a reward that was about to be granted.
-      if ! dismiss_reward_ad; then
-        for attempt in 1 2; do
-          sleep 10
-          if dismiss_reward_ad; then break; fi
-        done
-      fi
-      if ad_is_open; then
-        hard_close_ad mobile || true
+      if [[ "${ETALIEN_AD_KILL:-0}" == "1" ]]; then
+        # Early-kill experiment: stop the app right after the short wait
+        # instead of waiting for the ad's own close button. A reward that
+        # still lands means the completion report happened before the video
+        # finished; no reward means the ad must run to completion.
+        echo "early-kill: force-stopping after ${ad_wait}s (mobile round $round)" | tee -a "$out/probe-status.txt"
+        adb_run shell am force-stop "$package_name" || true
+        sleep 5
+      else
+        capture_screen "screen-mobile-ad-finished-$tag"
+        # Give the ad several graceful close chances before force-stopping the
+        # app: an early kill can drop a reward that was about to be granted.
+        if ! dismiss_reward_ad; then
+          for attempt in 1 2; do
+            sleep 10
+            if dismiss_reward_ad; then break; fi
+          done
+        fi
+        if ad_is_open; then
+          hard_close_ad mobile || true
+        fi
       fi
     else
       consecutive_fail=$((consecutive_fail + 1))

@@ -133,7 +133,8 @@ jobs:
           ETALIEN_CHANNEL: 'official'
           ETALIEN_MOBILE_ADS: ${{ vars.PROBE_MOBILE_ADS || '1' }}
           ETALIEN_PC_ADS: ${{ vars.PROBE_PC_ADS || '0' }}
-          ETALIEN_AD_WAIT: ${{ vars.PROBE_AD_WAIT || '12' }}
+          ETALIEN_AD_WAIT: ${{ vars.PROBE_AD_WAIT || '5' }}
+          ETALIEN_AD_KILL: ${{ vars.PROBE_AD_KILL || '1' }}
           ETALIEN_TOTAL_BUDGET: '900'
           ETALIEN_COLLECT_APP_LOGS: '1'
         shell: bash
