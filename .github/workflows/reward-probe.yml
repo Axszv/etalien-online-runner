@@ -6,9 +6,7 @@ name: etalien-reward-probe
 #   early-close  Redroid run that closes each rewarded ad after a short wait
 #                and checks whether the ladder still credits it
 on:
-  push:
-    branches:
-      - feat/apk-reward-bypass
+  workflow_dispatch:
 
 permissions:
   contents: read

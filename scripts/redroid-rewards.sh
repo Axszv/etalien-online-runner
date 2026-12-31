@@ -671,7 +671,7 @@ run_mobile_phase() {
       # (Sigmob / Kuaishou), and closing at 60s killed the app before the
       # reward callback fired (12-31 round 1 ended in hard_close_ad, 0/7).
       # ETALIEN_AD_WAIT shortens the window for the early-close experiment.
-      if [[ "${ETALIEN_AD_TIMING:-0}" == "1" ]]; then
+      if [[ "${ETALIEN_AD_TIMING:-1}" == "1" ]]; then
         # Reward-timing mode: poll the protocol while the ad is still on
         # screen. Once the watch counter moves the reward is already
         # credited, so the app can be stopped immediately instead of waiting
@@ -1056,7 +1056,7 @@ if [[ "$pc_watch_enabled" == "true" ]] && (( pc_planned > 0 )); then
     fi
 
     capture_screen "screen-pc-ad-started-$round"
-    if [[ "${ETALIEN_AD_TIMING:-0}" == "1" ]]; then
+    if [[ "${ETALIEN_AD_TIMING:-1}" == "1" ]]; then
       # Reward-timing mode: poll the PC config until the watched count moves,
       # then stop the app at once. The old fixed 75s wait plus UI polling was
       # the slowest part of the PC ladder.

@@ -206,6 +206,7 @@ jobs:
           ETALIEN_MOBILE_ADS: ${{ inputs.mobile_ads || '7' }}
           ETALIEN_PC_ADS: ${{ inputs.pc_ads || '15' }}
           ETALIEN_TOTAL_BUDGET: ${{ inputs.total_budget || '19500' }}
+          ETALIEN_AD_TIMING: '1'
         shell: bash
         run: |
           if [[ -z "$ETALIEN_TOKEN" || -z "$ETALIEN_DVC" ]]; then
