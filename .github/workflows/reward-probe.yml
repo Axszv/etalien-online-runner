@@ -5,6 +5,9 @@ name: etalien-reward-probe
 # starts Redroid or plays an ad. Kept on an experiment branch only.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - feat/apk-reward-bypass
 
 permissions:
   contents: read
